@@ -1,5 +1,9 @@
 #include "soc/soc_ulp.h"
 #include "soc/rtc_io_reg.h"
+#include "soc/rtc_cntl_reg.h"
+
+// Bit 27 of RTC_CNTL_LOW_POWER_ST_REG: main CPU is running (RTC FSM idle).
+#define RTC_CNTL_MAIN_STATE_IN_IDLE_BIT 27
 
 // rtc gpio 0 3 4 5 8 9
 // 0011 0011 1001
@@ -43,6 +47,8 @@ debug_r2:
         .data
 
 // Definte a 16-bit button history. High-bytes are empty.
+// Each entry is 3 words: RTC pin number, sample history, and the debounced
+// on/off state last computed for the button (used for hysteresis).
 // sw6 - rtc_gpio0
 // sw5 - rtc_gpio3
 // sw4 - rtc_gpio4
@@ -51,7 +57,8 @@ debug_r2:
 // sw1 - rtc_gpio8
 #define BUTTON_HISTORY_PIN_OFFSET 0
 #define BUTTON_HISTORY_HISTORY_OFFSET 4
-#define BUTTON_HISTORY_ENTRY_WORDS 2
+#define BUTTON_HISTORY_STATE_OFFSET 8
+#define BUTTON_HISTORY_ENTRY_WORDS 3
 #define BUTTON_HISTORY_ARRAY_WORDS (6 * BUTTON_HISTORY_ENTRY_WORDS)
         .global button_history
 button_history:
@@ -59,26 +66,32 @@ button_history:
 button_history0:
         .long 0
         .long 0x0000FFFF
+        .long 0
         .global button_history1
 button_history1:
         .long 0
         .long 0x0000FFFF
+        .long 0
         .global button_history2
 button_history2:
         .long 0
         .long 0x0000FFFF
+        .long 0
         .global button_history3
 button_history3:
         .long 0
         .long 0x0000FFFF
+        .long 0
         .global button_history4
 button_history4:
         .long 0
         .long 0x0000FFFF
+        .long 0
         .global button_history5
 button_history5:
         .long 0
         .long 0x0000FFFF
+        .long 0
 
 // Program code here.
         .text
@@ -130,14 +143,16 @@ start_sampling:
         MOVE R0, debug_r0
         ST R3, R0, 0
 
-        // Reset history. This shouldn't be necessary, but let's be sure.
+        // Reset history to "all released" and the debounced state to off.
         MOVE R0, 0
 reset_history:
-        MOVE R1, 0xFFFF
         ADD R2, R0, button_history
+        MOVE R1, 0xFFFF
         ST R1, R2, BUTTON_HISTORY_HISTORY_OFFSET
+        MOVE R1, 0
+        ST R1, R2, BUTTON_HISTORY_STATE_OFFSET
         ADD R0, R0, BUTTON_HISTORY_ENTRY_WORDS
-        JUMPR reset_history, 12, LT
+        JUMPR reset_history, BUTTON_HISTORY_ARRAY_WORDS, LT
 
         // Move to stage 2. Load GPIO back to R0 tne start sampling
         SLEEP 1
@@ -206,39 +221,59 @@ debounce:
         ADD R3, R0, button_history
         LD R1, R3, BUTTON_HISTORY_HISTORY_OFFSET
 
-        // Test if button is down.
+        // Buttons are active low: a 0 sample means pressed.
+        //
+        // Test for a clean released->pressed edge.
         AND R0, R1, DEBOUNCE_MASK
         SUB R0, R0, DEBOUNCE_DOWN
         JUMPR debounce_not_down, 0, GT
 
-        // Button is transitioning down. Set history to all down.
-        // Set R2 to off state.
+        // Button looks like it was just pressed. Set history to all
+        // pressed but keep the previous state for now: the middle samples
+        // are not checked by the mask, so "on" is only reported once the
+        // next batch of samples keeps the history at all 0s.
         MOVE R2, 0
         ST R2, R3, BUTTON_HISTORY_HISTORY_OFFSET
+        LD R2, R3, BUTTON_HISTORY_STATE_OFFSET
         JUMP debounce_next
 
 debounce_not_down:
+        // Test for a clean pressed->released edge.
         AND R0, R1, DEBOUNCE_MASK
         SUB R0, R0, DEBOUNCE_UP
         JUMPR debounce_unknown, 0, GT
 
-        // Button is transitioning up. Set history to all up.
+        // Button was just released. Set history to all released and
+        // R2 to the off state.
         MOVE R2, 0xFFFF
         ST R2, R3, BUTTON_HISTORY_HISTORY_OFFSET
-
-        // Set R2 to on state.
-        MOVE R2, 1
+        MOVE R2, 0
         JUMP debounce_next
 
 debounce_unknown:
-        // Default to off unless all bits are 0.
-        // Note this does NOT clean the history.
-        MOVE R2, 0
-        MOVE R0, R1
-        JUMPR debounce_next, 0, GT
+        // No clean edge. A history of all 0s is solidly on and all 1s is
+        // solidly off. Anything in between is bounce or noise, so keep the
+        // previous state rather than reporting a release: a single stray
+        // sample during a hold used to publish off-then-on, which restarted
+        // the song. Note this does NOT clean the history.
+
+        // All samples pressed: on.
         MOVE R2, 1
+        MOVE R0, R1
+        JUMPR debounce_next, 1, LT
+
+        // All samples released (0xFFFF + 1 wraps to 0): off.
+        MOVE R2, 0
+        ADD R0, R1, 1
+        JUMPR debounce_next, 1, LT
+
+        // Mixed samples: keep the previous debounced state.
+        LD R2, R3, BUTTON_HISTORY_STATE_OFFSET
 
 debounce_next:
+        // Remember the debounced state for next time.
+        ST R2, R3, BUTTON_HISTORY_STATE_OFFSET
+
         // Update the button state bitvector base on
         // ON/OFF state in R2.
         MOVE R0, tmp_button_state
@@ -266,9 +301,23 @@ debounce_next:
         // Publish the button state
         MOVE R1, last_button_state
         ST R0, R1, 0
+
+        // WAKE is silently dropped unless the RTC controller is either
+        // running the main CPU (MAIN_STATE_IN_IDLE) or in deep sleep and
+        // ready to wake (RDY_FOR_WAKEUP). While the chip is transitioning
+        // into sleep neither bit is set, so spin until one is.
+wait_wake_ready:
+        READ_RTC_REG(RTC_CNTL_LOW_POWER_ST_REG, RTC_CNTL_MAIN_STATE_IN_IDLE_BIT, 1)
+        MOVE R1, R0
+        READ_RTC_FIELD(RTC_CNTL_LOW_POWER_ST_REG, RTC_CNTL_RDY_FOR_WAKEUP)
+        OR R0, R0, R1
+        JUMP wait_wake_ready, EQ
         WAKE
 
-        // If all off in tmp_button_state vetor, move back to slow polling.
+        // Reload the published state (R0 was clobbered by the check above).
+        // If all buttons are off, move back to slow polling.
+        MOVE R1, last_button_state
+        LD R0, R1, 0
         JUMPR start_slow_poll, 1, LT
         HALT
 

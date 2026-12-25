@@ -76,14 +76,40 @@ void IRAM_ATTR Buttons::on_ulp_interrupt(void* param) {
 }
 
 void IRAM_ATTR Buttons::push_button_state(uint64_t bs_bits) {
-  wake_incr();
+  const uint32_t bits = static_cast<uint32_t>(bs_bits) & 0x3F;
+
+  // The ULP sends a WAKE on every publish, including "nothing pressed"
+  // ones caused by line noise. Those must not renew the wake lease or the
+  // box never sleeps.
+  if (bits == 0 && last_pushed_bits_ == 0) {
+    return;
+  }
+
+  // A held button keeps the box awake. If the sleep task has already
+  // committed to deep sleep, drop the event; the ULP wakes the chip again
+  // if the button is still down.
+  if (!wake_incr()) {
+    return;
+  }
+
+  // While a button is held the ULP republishes the same state every 5ms.
+  // Only queue changes so the repeats cannot fill the queue and push out a
+  // real transition.
+  if (bits == last_pushed_bits_) {
+    return;
+  }
+
   // Make sure to grab a snapshot to avoid race conditions.
-  ButtonState bs = to_bs(bs_bits);
-  xQueueSendFromISR(button_state_queue_, &bs, NULL);
+  ButtonState bs = to_bs(bits);
+  if (xQueueSendFromISR(button_state_queue_, &bs, NULL) == pdTRUE) {
+    last_pushed_bits_ = bits;
+  }
 }
 
-void Buttons::on_play_done() {
-  led_->off_and_follow(currently_playing_);
+void Buttons::on_play_done(SongColor color) {
+  // Use the color reported by the player rather than currently_playing_,
+  // which may already point at the next song.
+  led_->off_and_follow(color);
 }
 
 // This reads the button state and sends commands until all buttons are
@@ -94,10 +120,17 @@ void Buttons::process_buttons() {
   std::array<uint64_t, kNumColors> button_down_times;
   while (1) {
     // Read button state and turn into a command. May have just woke from deep sleep.
+    // NOTE: Do NOT call wake_incr() on timeout. Wake tracking is a time lease
+    // (see wake.cc), and renewing it every 100ms here kept the box awake
+    // forever after its first wake-up.
     if (xQueueReceive(button_state_queue_, &bs, 100 / portTICK_PERIOD_MS) == pdFALSE) {
-      // Synthetically increment the wake counter to balance out the decrement later.
-      wake_incr();
       bs = to_bs(ulp_last_button_state);
+    }
+
+    // The sleep task has committed to deep sleep. Do not start anything
+    // new; a button that is still down wakes the chip again via the ULP.
+    if (wake_sleep_committed()) {
+      continue;
     }
     std::array<ButtonEvent,6> events;
     state_to_events(events, prev_bs, bs);

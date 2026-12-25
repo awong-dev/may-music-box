@@ -94,7 +94,6 @@ extern "C" void app_main(void)
 {
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   // Unused pin. Set to output.
-  // TODO: consider isolating.
   gpio_set_direction(GPIO_NUM_12, GPIO_MODE_OUTPUT);
 
   Led led;

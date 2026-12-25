@@ -19,7 +19,7 @@
 #include "wake.h"
 
 namespace {
-constexpr int kDefaultVolume = -12;  // from -64 to 64.  -64 is very quiet. 64 is max.  -15 seems 
+constexpr int kDefaultVolume = -12;  // from -64 to 64.  -64 is very quiet. 64 is max.  -15 seems good.
 }  // namespace
 
 AudioPlayer::AudioPlayer(ringbuf_handle_t follow_ringbuf, int follow_rate) {
@@ -99,7 +99,11 @@ void AudioPlayer::stop_playing() {
 }
 
 void AudioPlayer::start_playing(SongColor color) {
-  wake_incr();
+  if (!wake_incr()) {
+    // Deep sleep is already committed. Do not start a song that is about
+    // to be cut off.
+    return;
+  }
   static constexpr std::array kSongs = {
     "/sdcard/violin.mp3",
     "/sdcard/piano.mp3",
@@ -110,9 +114,14 @@ void AudioPlayer::start_playing(SongColor color) {
   };
         
   const auto song = kSongs[static_cast<int>(color)];
+  ESP_LOGI(TAG, "Song: %s", song);
   audio_element_set_uri(fatfs_stream_reader_, song);
   audio_pipeline_reset_ringbuffer(pipeline_);
   audio_pipeline_reset_elements(pipeline_);
+  // Set only after the elements have left the FINISHED/ERROR state, so the
+  // pipeline thread cannot pair a leftover "finished" report from the
+  // previous song with the new color.
+  playing_color_ = color;
   audio_pipeline_run(pipeline_);
 }
 
@@ -155,14 +164,43 @@ void AudioPlayer::pipeline_task() {
 
         continue;
       }
-      // Advance to the next song when previous finishes
-      if (msg.source == (void *) i2s_stream_writer_
-          && msg.cmd == AEL_MSG_CMD_REPORT_STATUS) {
-        audio_element_state_t el_state = audio_element_get_state(i2s_stream_writer_);
-        if (el_state == AEL_STATE_FINISHED || el_state == AEL_STATE_STOPPED || el_state == AEL_STATE_ERROR) {
-          ESP_LOGI(TAG, "[ * ] Finished.");
+      if (msg.cmd == AEL_MSG_CMD_REPORT_STATUS) {
+        // Decide from the status carried in the message, not from the
+        // element's current state alone. stop_playing() on a pipeline that
+        // already finished makes each element report STOPPED while its
+        // state still reads FINISHED; trusting the state there turned off
+        // the LED of the song that was about to start.
+        //
+        // Also check the element's current state. A report left over from
+        // the previous song is stale once the elements have been reset
+        // (state INIT) for the next one.
+        const int status = static_cast<int>(reinterpret_cast<intptr_t>(msg.data));
+        const auto source = static_cast<audio_element_handle_t>(msg.source);
+        const audio_element_state_t el_state = audio_element_get_state(source);
+
+        // Natural end: the last element in the pipeline finished.
+        const bool finished =
+            source == i2s_stream_writer_
+            && status == AEL_STATUS_STATE_FINISHED
+            && el_state == AEL_STATE_FINISHED;
+
+        // An error in any element ends the song: the elements downstream of
+        // it block forever and i2s never reports anything. Elements report
+        // a process error just before they move to the ERROR state, so only
+        // rule out the reset state here.
+        const bool errored =
+            (source == fatfs_stream_reader_ || source == mp3_decoder_
+             || source == led_downmix_ || source == i2s_stream_writer_)
+            && status >= AEL_STATUS_ERROR_OPEN
+            && status <= AEL_STATUS_ERROR_UNKNOWN
+            && el_state != AEL_STATE_INIT;
+
+        if (finished || errored) {
+          SongColor color = playing_color_;
+          ESP_LOGI(TAG, "[ * ] %s color %d.", errored ? "Error on" : "Finished",
+                   static_cast<int>(color));
           if (on_play_done_) {
-            on_play_done_(on_play_done_param_);
+            on_play_done_(on_play_done_param_, color);
           }
         }
         continue;

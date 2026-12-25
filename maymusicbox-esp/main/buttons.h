@@ -64,15 +64,19 @@ class Buttons {
   static void IRAM_ATTR on_ulp_interrupt(void* param);
   void push_button_state(uint64_t bs_bits);
 
-  static void on_play_done_thunk(void* param) {
-    static_cast<Buttons*>(param)->on_play_done();
+  static void on_play_done_thunk(void* param, SongColor color) {
+    static_cast<Buttons*>(param)->on_play_done(color);
   }
 
-  void on_play_done();
+  // Runs on the audio pipeline thread.
+  void on_play_done(SongColor color);
 
   std::unique_ptr<AudioPlayer> player_;
   Led* led_ = nullptr;
   std::atomic<SongColor> currently_playing_{SongColor::Invalid};
+
+  // Last button bits successfully queued by push_button_state().
+  uint32_t last_pushed_bits_ = 0;
 
   QueueHandle_t button_state_queue_ = xQueueCreate(10, sizeof(ButtonState));
 };

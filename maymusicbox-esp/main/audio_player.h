@@ -1,6 +1,8 @@
 #ifndef AUDIO_PLAYER_H_
 #define AUDIO_PLAYER_H_
 
+#include <atomic>
+
 #include "freertos/FreeRTOS.h"
 
 #include "audio_element.h"
@@ -14,8 +16,12 @@ class AudioPlayer {
   void stop_playing();
   void start_playing(SongColor color);
 
-  // Runs on the audio player thread.
-  void set_on_play_done(void(*fn)(void* param), void* param) {
+  // Called on the audio player thread when a song reaches its natural end
+  // (or errors out). It is NOT called for a stop_playing() initiated by the
+  // caller, since the caller already knows about that. |color| is the song
+  // that finished.
+  using OnPlayDone = void(*)(void* param, SongColor color);
+  void set_on_play_done(OnPlayDone fn, void* param) {
     on_play_done_ = fn;
     on_play_done_param_ = param;
   }
@@ -27,8 +33,12 @@ class AudioPlayer {
   audio_element_handle_t led_downmix_ = nullptr;
   audio_element_handle_t fatfs_stream_reader_ = nullptr;
   audio_event_iface_handle_t evt_ = nullptr;
-  void (*on_play_done_)(void*) = nullptr;
+  OnPlayDone on_play_done_ = nullptr;
   void* on_play_done_param_ = nullptr;
+
+  // Color passed to the most recent start_playing(). Written on the caller's
+  // thread, read on the pipeline thread.
+  std::atomic<SongColor> playing_color_{SongColor::Invalid};
 
   static esp_err_t set_volume(void *obj, int vol);
   static esp_err_t get_volume(void *obj, int* vol);
