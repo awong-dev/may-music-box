@@ -189,9 +189,12 @@ esp_err_t handle_status(httpd_req_t* req) {
       ota != nullptr && esp_ota_get_partition_description(ota, &ota_desc) == ESP_OK;
 
   const WifiSettings wifi = settings_wifi();
+  const TitleSetting title = settings_title();
 
   char json[1024];
-  snprintf(json, sizeof(json), "{\"version\":\"");
+  snprintf(json, sizeof(json), "{\"title\":\"");
+  append_json_string(json, sizeof(json), title.text);
+  strlcat(json, "\",\"version\":\"", sizeof(json));
   append_json_string(json, sizeof(json), app->version);
   strlcat(json, "\",\"running\":\"", sizeof(json));
   append_json_string(json, sizeof(json), running ? running->label : "?");
@@ -205,14 +208,16 @@ esp_err_t handle_status(httpd_req_t* req) {
                   "\",\"use_ota\":%s,\"volume\":%d,\"levels\":%d,\"songs\":[",
                   settings_use_ota() ? "true" : "false",
                   settings_volume_level(), kNumVolumeLevels);
+  const ButtonMap buttons = settings_button_map();
   for (int i = 0; i < kNumColors && len < sizeof(json); ++i) {
     char path[64];
     snprintf(path, sizeof(path), "/sdcard/%s.mp3", kSongNames[i]);
     struct stat st;
     const long size = (stat(path, &st) == 0) ? static_cast<long>(st.st_size) : -1;
     len += snprintf(json + len, sizeof(json) - len,
-                    "%s{\"name\":\"%s\",\"color\":\"%s\",\"size\":%ld}",
-                    i == 0 ? "" : ",", kSongNames[i], kColorNames[i], size);
+                    "%s{\"name\":\"%s\",\"color\":\"%s\",\"button\":%d,\"size\":%ld}",
+                    i == 0 ? "" : ",", kSongNames[i], kColorNames[i],
+                    buttons.button[i], size);
   }
   strlcat(json, "]}", sizeof(json));
 
@@ -389,6 +394,43 @@ esp_err_t handle_wifi(httpd_req_t* req) {
   return httpd_resp_sendstr(req, "Saved. Applies next time config mode starts.");
 }
 
+// Body is one digit per color, in color order: the button, 1 to 6, that
+// plays that color. Applies from the next restart.
+esp_err_t handle_buttons(httpd_req_t* req) {
+  note_activity();
+  char body[kNumColors + 1];
+  if (!read_body(req, body, sizeof(body)) || strlen(body) != kNumColors) {
+    return bad_request(req, "Bad request");
+  }
+  ButtonMap map;
+  for (int i = 0; i < kNumColors; ++i) {
+    map.button[i] = body[i] - '0';
+  }
+  if (!settings_valid_button_map(map)) {
+    return bad_request(req, "Give each color a different button, 1 to 6");
+  }
+  if (settings_set_button_map(map) != ESP_OK) {
+    return server_error(req, "Save failed");
+  }
+  return httpd_resp_sendstr(req, "Buttons saved.");
+}
+
+// Body is the new title for the web page. Empty restores the default.
+esp_err_t handle_title(httpd_req_t* req) {
+  note_activity();
+  char body[kMaxTitleLen + 1];
+  if (!read_body(req, body, sizeof(body))) {
+    return bad_request(req, "Name must be at most 48 characters");
+  }
+  if (strchr(body, '\n') != nullptr || strchr(body, '\r') != nullptr) {
+    return bad_request(req, "Name must be a single line");
+  }
+  if (settings_set_title(body) != ESP_OK) {
+    return server_error(req, "Save failed");
+  }
+  return httpd_resp_sendstr(req, "Name saved.");
+}
+
 // Body is "<key>\n<type>\n<value>", where type is int, str or del.
 esp_err_t handle_option(httpd_req_t* req) {
   note_activity();
@@ -459,7 +501,7 @@ esp_err_t handle_exit(httpd_req_t* req) {
 void start_web_server() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.stack_size = 8 * 1024;
-  config.max_uri_handlers = 12;
+  config.max_uri_handlers = 16;
   config.uri_match_fn = httpd_uri_match_wildcard;
   // Uploads over a slow link can stall for a while between chunks.
   config.recv_wait_timeout = 15;
@@ -475,6 +517,8 @@ void start_web_server() {
     {.uri = "/api/ota", .method = HTTP_POST, .handler = handle_ota, .user_ctx = nullptr},
     {.uri = "/api/audio/*", .method = HTTP_PUT, .handler = handle_audio, .user_ctx = nullptr},
     {.uri = "/api/wifi", .method = HTTP_POST, .handler = handle_wifi, .user_ctx = nullptr},
+    {.uri = "/api/buttons", .method = HTTP_POST, .handler = handle_buttons, .user_ctx = nullptr},
+    {.uri = "/api/title", .method = HTTP_POST, .handler = handle_title, .user_ctx = nullptr},
     {.uri = "/api/option", .method = HTTP_POST, .handler = handle_option, .user_ctx = nullptr},
     {.uri = "/api/revert", .method = HTTP_POST, .handler = handle_revert, .user_ctx = nullptr},
     {.uri = "/api/exit", .method = HTTP_POST, .handler = handle_exit, .user_ctx = nullptr},

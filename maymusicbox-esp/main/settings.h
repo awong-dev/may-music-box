@@ -6,6 +6,8 @@
 
 #include "esp_err.h"
 
+#include "song.h"
+
 // Persistent settings, stored in NVS.
 //
 // There are two namespaces:
@@ -42,6 +44,26 @@ struct WifiSettings {
 bool settings_valid_wifi(const char* ssid, const char* password);
 WifiSettings settings_wifi();
 esp_err_t settings_set_wifi(const char* ssid, const char* password);
+
+// Name shown at the top of the config web page. 1 to kMaxTitleLen bytes.
+inline constexpr size_t kMaxTitleLen = 48;
+struct TitleSetting {
+  char text[kMaxTitleLen + 1];
+};
+TitleSetting settings_title();
+// An empty title restores the default.
+esp_err_t settings_set_title(const char* title);
+
+// Which button plays each color. Boards are not all wired alike, so the
+// button for a color can be reassigned. Buttons are numbered 1 to
+// kNumColors in wiring order (GPIO 36, 39, 34, 35, 32, 33); by default
+// button 1 is the first color, red, and so on. Each button is used once.
+struct ButtonMap {
+  uint8_t button[kNumColors];  // Indexed by SongColor; values 1..kNumColors.
+};
+bool settings_valid_button_map(const ButtonMap& map);
+ButtonMap settings_button_map();
+esp_err_t settings_set_button_map(const ButtonMap& map);
 
 // Whether the factory image should hand over to the firmware in the OTA
 // slot. Set after a successful firmware upload.

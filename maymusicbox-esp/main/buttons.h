@@ -66,7 +66,7 @@ class Buttons {
   static constexpr inline uint64_t kLongPressUs = 30*1000*1000;
 
   // Holding exactly two buttons this long enters volume selection.
-  static constexpr inline int64_t kVolumeHoldUs = 10*1000*1000;
+  static constexpr inline int64_t kVolumeHoldUs = 5*1000*1000;
 
   // Volume selection ends after this long without a button press. Shorter
   // than the wake lease so the mode ends before the box goes to sleep.
@@ -74,7 +74,7 @@ class Buttons {
 
   // Holding the same two buttons this long, straight through volume
   // selection, enters config mode.
-  static constexpr inline int64_t kConfigHoldUs = 30*1000*1000;
+  static constexpr inline int64_t kConfigHoldUs = 15*1000*1000;
 
   // Begins the move to config mode, which runs from the factory image
   // after a restart. The restart waits until the buttons are released.

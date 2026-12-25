@@ -16,6 +16,7 @@
 #include "boot_mode.h"
 #include "config_mode.h"
 #include "led.h"
+#include "settings.h"
 #include "ulp_button_wake.h"
 #include "wake.h"
 
@@ -45,14 +46,27 @@ void state_to_events(std::array<ButtonEvent,6>& events,
   events[5] = button_state_to_event(prev.b5, cur.b5);
 }
 
+// For each color, the bit in the ULP's button state that is its button.
+// The ULP reports buttons in wiring order; which color each one plays is a
+// setting. Read from an interrupt handler, so this must stay in RAM.
+DRAM_ATTR uint32_t g_color_mask[kNumColors] = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20};
+
+void load_button_map() {
+  const ButtonMap map = settings_button_map();
+  for (int i = 0; i < kNumColors; ++i) {
+    g_color_mask[i] = 1u << (map.button[i] - 1);
+  }
+}
+
+// Converts the ULP's button bits, in wiring order, to buttons by color.
 ButtonState IRAM_ATTR to_bs(uint32_t bs_bits) {
   ButtonState bs;
-  bs.b0 = bs_bits & 0x01;
-  bs.b1 = bs_bits & 0x02;
-  bs.b2 = bs_bits & 0x04;
-  bs.b3 = bs_bits & 0x08;
-  bs.b4 = bs_bits & 0x10;
-  bs.b5 = bs_bits & 0x20;
+  bs.b0 = bs_bits & g_color_mask[0];
+  bs.b1 = bs_bits & g_color_mask[1];
+  bs.b2 = bs_bits & g_color_mask[2];
+  bs.b3 = bs_bits & g_color_mask[3];
+  bs.b4 = bs_bits & g_color_mask[4];
+  bs.b5 = bs_bits & g_color_mask[5];
 
   return bs;
 }
@@ -62,6 +76,9 @@ ButtonState IRAM_ATTR to_bs(uint32_t bs_bits) {
 const uint64_t Buttons::kLongPressUs;
 
 Buttons::Buttons(Led* led) : led_(led) {
+  // Before the first button state is converted.
+  load_button_map();
+
   // Manually insert first message since interrupt was consumed by waking the
   // entire program. Use the button state captured in the wakeup stub.
   auto wbs = get_wake_button_state();

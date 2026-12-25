@@ -22,9 +22,12 @@ constexpr char kVolumeKey[] = "vol_level";
 constexpr char kSsidKey[] = "ap_ssid";
 constexpr char kPasswordKey[] = "ap_pass";
 constexpr char kUseOtaKey[] = "use_ota";
+constexpr char kTitleKey[] = "title";
+constexpr char kButtonMapKey[] = "btn_map";
 
 constexpr char kDefaultSsid[] = "maymusicbox";
 constexpr char kDefaultPassword[] = "maymusicbox";
+constexpr char kDefaultTitle[] = "May Music Box";
 
 // RAII handle. is_open() is false if NVS is unusable or, for read-only
 // access, if the namespace has never been written.
@@ -219,6 +222,88 @@ esp_err_t settings_set_wifi(const char* ssid, const char* password) {
     err = nvs_set_str(nvs.handle(), kPasswordKey, password);
   }
   return nvs.commit(err);
+}
+
+TitleSetting settings_title() {
+  TitleSetting title = {};
+  strlcpy(title.text, kDefaultTitle, sizeof(title.text));
+
+  Nvs nvs(kNamespace, NVS_READONLY);
+  if (!nvs.is_open()) {
+    return title;
+  }
+  TitleSetting stored = {};
+  size_t size = sizeof(stored.text);
+  if (nvs_get_str(nvs.handle(), kTitleKey, stored.text, &size) == ESP_OK
+      && stored.text[0] != '\0') {
+    title = stored;
+  }
+  return title;
+}
+
+esp_err_t settings_set_title(const char* title) {
+  if (strlen(title) > kMaxTitleLen) {
+    return ESP_ERR_INVALID_ARG;
+  }
+  Nvs nvs(kNamespace, NVS_READWRITE);
+  if (!nvs.is_open()) {
+    return ESP_FAIL;
+  }
+  if (title[0] == '\0') {
+    const esp_err_t err = nvs_erase_key(nvs.handle(), kTitleKey);
+    return nvs.commit(err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err);
+  }
+  return nvs.commit(nvs_set_str(nvs.handle(), kTitleKey, title));
+}
+
+bool settings_valid_button_map(const ButtonMap& map) {
+  unsigned seen = 0;
+  for (uint8_t button : map.button) {
+    if (button < 1 || button > kNumColors) {
+      return false;
+    }
+    seen |= 1u << (button - 1);
+  }
+  // Every button assigned means none is assigned twice.
+  return seen == (1u << kNumColors) - 1;
+}
+
+ButtonMap settings_button_map() {
+  ButtonMap map;
+  for (int i = 0; i < kNumColors; ++i) {
+    map.button[i] = i + 1;
+  }
+
+  Nvs nvs(kNamespace, NVS_READONLY);
+  if (!nvs.is_open()) {
+    return map;
+  }
+  // Stored as one digit per color, such as "123456".
+  char digits[kNumColors + 1] = {};
+  size_t size = sizeof(digits);
+  if (nvs_get_str(nvs.handle(), kButtonMapKey, digits, &size) != ESP_OK
+      || strlen(digits) != kNumColors) {
+    return map;
+  }
+  ButtonMap stored;
+  for (int i = 0; i < kNumColors; ++i) {
+    stored.button[i] = digits[i] - '0';
+  }
+  return settings_valid_button_map(stored) ? stored : map;
+}
+
+esp_err_t settings_set_button_map(const ButtonMap& map) {
+  if (!settings_valid_button_map(map)) {
+    return ESP_ERR_INVALID_ARG;
+  }
+  char digits[kNumColors + 1] = {};
+  for (int i = 0; i < kNumColors; ++i) {
+    digits[i] = '0' + map.button[i];
+  }
+  Nvs nvs(kNamespace, NVS_READWRITE);
+  return nvs.commit(nvs.is_open()
+      ? nvs_set_str(nvs.handle(), kButtonMapKey, digits)
+      : ESP_FAIL);
 }
 
 bool settings_use_ota() {

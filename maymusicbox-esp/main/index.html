@@ -15,7 +15,7 @@ td{padding:.2em .6em .2em 0}
 </style>
 </head>
 <body>
-<h1>May Music Box</h1>
+<h1 id="title">May Music Box</h1>
 <div id="msg">Loading...</div>
 
 <section>
@@ -43,6 +43,23 @@ td{padding:.2em .6em .2em 0}
 <label>Name <input id="ssid" maxlength="32"></label><br>
 <label>Password <input id="pass" maxlength="63"></label> (8 to 63 characters)<br>
 <button onclick="saveWifi()">Save</button>
+</section>
+
+<section>
+<h2>Buttons</h2>
+<p>Which button plays each color. Buttons are numbered 1 to 6 in the order
+they are wired; unchanged, 1 is red and 6 is purple. If pressing the purple
+button plays the orange song, that button is number 2: set purple to 2.
+Each number can be used once.</p>
+<table id="buttons"></table>
+<button onclick="saveButtons()">Save</button>
+</section>
+
+<section>
+<h2>Name</h2>
+<p>The name shown at the top of this page. Leave empty for the default.</p>
+<input id="name" maxlength="48">
+<button onclick="post('/api/title', $('name').value)">Save</button>
 </section>
 
 <section>
@@ -96,6 +113,9 @@ function refresh() {
         '. Uploaded firmware: ' + (s.ota_version || 'none') +
         (s.use_ota ? ' (in use).' : ' (not in use).');
     $('ssid').value = s.ssid;
+    $('title').textContent = s.title;
+    document.title = s.title;
+    $('name').value = s.title;
 
     $('volume').innerHTML = '';
     for (let level = 1; level <= s.levels; level++) {
@@ -104,6 +124,16 @@ function refresh() {
       b.disabled = (level == s.volume);
       b.onclick = () => post('/api/volume', String(level));
       $('volume').append(b, ' ');
+    }
+
+    $('buttons').innerHTML = '';
+    for (const song of s.songs) {
+      const row = $('buttons').insertRow();
+      row.insertCell().textContent = song.color;
+      const pick = document.createElement('select');
+      for (let n = 1; n <= s.songs.length; n++) pick.add(new Option(n, n));
+      pick.value = song.button;
+      row.insertCell().append(pick);
     }
 
     $('songs').innerHTML = '';
@@ -131,6 +161,10 @@ function uploadFirmware() {
   const file = $('fwfile').files[0];
   if (!file) { say('Choose a firmware file first.'); return; }
   send('POST', '/api/ota', file, 'Uploading firmware').catch(() => {});
+}
+function saveButtons() {
+  const picks = [...$('buttons').querySelectorAll('select')].map(p => p.value);
+  post('/api/buttons', picks.join(''));
 }
 function saveWifi() { post('/api/wifi', $('ssid').value + '\n' + $('pass').value); }
 function setOption() {
