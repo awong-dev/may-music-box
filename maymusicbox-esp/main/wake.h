@@ -16,6 +16,10 @@ uint32_t get_wake_button_state();
 // picked up again by the ULP once the chip is asleep.
 bool IRAM_ATTR wake_incr();
 
+// While held, the box does not go to sleep regardless of the lease. Used by
+// config mode, which has to stay up while the web server is running.
+void wake_hold_awake(bool hold);
+
 // True once the sleep task has committed to entering deep sleep.
 bool wake_sleep_committed();
 

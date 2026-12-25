@@ -1,5 +1,6 @@
-idf_component_register(SRCS "maymusicbox-esp.cc" "buttons.cc" "logging.cc" "audio_player.cc" "led.cc" "led_downmix.cc" "wake.cc"
-                    INCLUDE_DIRS ".")
+idf_component_register(SRCS "maymusicbox-esp.cc" "boot_mode.cc" "buttons.cc" "config_mode.cc" "logging.cc" "audio_player.cc" "led.cc" "led_downmix.cc" "settings.cc" "tone_source.cc" "wake.cc"
+                    INCLUDE_DIRS "."
+                    EMBED_TXTFILES "index.html")
 
 set(ulp_app_name ulp_button_wake)
 set(ulp_s_sources ulp/button_wake.S)

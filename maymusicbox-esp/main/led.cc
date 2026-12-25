@@ -23,6 +23,12 @@ constexpr float kFlarePercentage = 0.9;
 constexpr int kFlareScale = 80;
 constexpr float kGlowPercentage = 0.7;
 
+// Pulse between these brightnesses. Each fade moves one duty step every
+// kPulseCyclesPerStep PWM cycles, which makes a fade last about 1.2 seconds.
+constexpr float kPulseHighPercentage = 0.7;
+constexpr float kPulseLowPercentage = 0.05;
+constexpr int kPulseCyclesPerStep = 27;
+
 ledc_channel_config_t default_channel_config() {
   ledc_channel_config_t channel_config = {};
   channel_config.speed_mode = kLedcSpeedMode;
@@ -120,6 +126,13 @@ void Led::off_and_follow(SongColor color) {
 void Led::flare_all_and_follow() {
   for (auto&& info : led_info_) {
     LedCommand c(Action::FlareToMaxThenOffAndFollow, info.channel, 0);
+    xQueueSend(command_queue_, &c, portMAX_DELAY);
+  }
+}
+
+void Led::pulse_all() {
+  for (auto&& info : led_info_) {
+    LedCommand c(Action::PulseUp, info.channel, 0);
     xQueueSend(command_queue_, &c, portMAX_DELAY);
   }
 }
@@ -238,6 +251,28 @@ void Led::handle_command(const LedCommand& command) {
           0,
           1,
           100,
+          LEDC_FADE_NO_WAIT));
+      break;
+
+    case Action::PulseUp:
+      state.next_action = Action::PulseDown;
+      ESP_ERROR_CHECK(ledc_set_fade_step_and_start(
+          kLedcSpeedMode,
+          command.channel,
+          kMaxDuty * kPulseHighPercentage,
+          1,
+          kPulseCyclesPerStep,
+          LEDC_FADE_NO_WAIT));
+      break;
+
+    case Action::PulseDown:
+      state.next_action = Action::PulseUp;
+      ESP_ERROR_CHECK(ledc_set_fade_step_and_start(
+          kLedcSpeedMode,
+          command.channel,
+          kMaxDuty * kPulseLowPercentage,
+          1,
+          kPulseCyclesPerStep,
           LEDC_FADE_NO_WAIT));
       break;
 

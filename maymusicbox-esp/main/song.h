@@ -13,4 +13,12 @@ enum class SongColor : int {
 
 inline constexpr int kNumColors = 6;
 
+// Indexed by SongColor. The song for a color is /sdcard/<name>.mp3.
+inline constexpr const char* kSongNames[kNumColors] = {
+  "violin", "piano", "french_horn", "orchestra", "harp", "flute",
+};
+inline constexpr const char* kColorNames[kNumColors] = {
+  "red", "orange", "yellow", "green", "blue", "purple",
+};
+
 #endif /* SONG_H_ */

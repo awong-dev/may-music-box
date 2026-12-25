@@ -18,6 +18,10 @@ class Led {
   void off_and_follow(SongColor color);
   void flare_all_and_follow();
 
+  // Fades every LED up and down together, until some other command is sent
+  // to it. Used while config mode is running.
+  void pulse_all();
+
   void print_led_times();
 
   // Follow ringbuf info.
@@ -43,6 +47,8 @@ class Led {
     DimToOffAndFollow,
     DimToGlow,
     OffAndFollow,
+    PulseUp,
+    PulseDown,
   };
 
   // Command executed by the main Led Task.  When a command is sent to the Led

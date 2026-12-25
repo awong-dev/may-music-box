@@ -1,5 +1,6 @@
 #include "buttons.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
@@ -9,8 +10,11 @@
 #include "driver/periph_ctrl.h"
 #include "driver/timer.h"
 #include "esp_log.h"
+#include "esp_system.h"
 
 #include "audio_player.h"
+#include "boot_mode.h"
+#include "config_mode.h"
 #include "led.h"
 #include "ulp_button_wake.h"
 #include "wake.h"
@@ -112,12 +116,86 @@ void Buttons::on_play_done(SongColor color) {
   led_->off_and_follow(color);
 }
 
+void Buttons::ensure_player() {
+  if (!player_) {
+    player_ = std::make_unique<AudioPlayer>(led_->follow_ringbuf(), Led::kFollowRateHz);
+    player_->set_on_play_done(&Buttons::on_play_done_thunk, this);
+  }
+}
+
+void Buttons::show_volume_level(int level) {
+  // Bar graph: level N lights the first N LEDs steadily, the rest are off.
+  for (int i = 0; i < kNumColors; i++) {
+    SongColor color = static_cast<SongColor>(i);
+    if (i < level) {
+      led_->flare_and_hold(color);
+    } else {
+      led_->off_and_follow(color);
+    }
+  }
+}
+
+void Buttons::enter_volume_mode() {
+  ESP_LOGI(TAG, "Entering volume selection.");
+  ensure_player();
+  volume_mode_ = true;
+  config_warned_ = false;
+  volume_mode_deadline_us_ = esp_timer_get_time() + kVolumeIdleUs;
+  currently_playing_ = SongColor::Invalid;
+
+  // play_tone() stops the song that the two-button press started.
+  show_volume_level(player_->volume_level());
+  player_->play_tone();
+}
+
+void Buttons::next_volume_level() {
+  // Cycle upward and wrap from the loudest back to the quietest.
+  int level = player_->volume_level() % AudioPlayer::kNumVolumeLevels + 1;
+  volume_mode_deadline_us_ = esp_timer_get_time() + kVolumeIdleUs;
+
+  // Stop the previous beep before the level is saved to flash, then beep
+  // at the new level.
+  player_->stop_playing();
+  player_->set_volume_level(level);
+  show_volume_level(level);
+  player_->play_tone();
+}
+
+void Buttons::exit_volume_mode() {
+  ESP_LOGI(TAG, "Leaving volume selection at level %d.", player_->volume_level());
+  volume_mode_ = false;
+  for (int i = 0; i < kNumColors; i++) {
+    led_->off_and_follow(static_cast<SongColor>(i));
+  }
+}
+
+void Buttons::request_config_mode() {
+  ESP_LOGI(TAG, "Config mode requested. Waiting for buttons to be released.");
+  volume_mode_ = false;
+  config_requested_ = true;
+  player_->stop_playing();
+  led_->pulse_all();
+}
+
+void Buttons::start_config_mode() {
+  ESP_LOGI(TAG, "Starting config mode.");
+  config_mode_ = true;
+  // The web server has to stay up, so do not sleep until restart.
+  wake_hold_awake(true);
+  led_->pulse_all();
+  config_mode_start();
+}
+
 // This reads the button state and sends commands until all buttons are
 // released.
 void Buttons::process_buttons() {
   ButtonState prev_bs = {};
   ButtonState bs = {};
-  std::array<uint64_t, kNumColors> button_down_times;
+  std::array<int64_t, kNumColors> button_down_times = {};
+
+  // Set once a two-button hold has triggered volume selection, so the same
+  // hold cannot trigger it again. Cleared when fewer than two are held.
+  bool volume_combo_latched = false;
   while (1) {
     // Read button state and turn into a command. May have just woke from deep sleep.
     // NOTE: Do NOT call wake_incr() on timeout. Wake tracking is a time lease
@@ -157,6 +235,97 @@ void Buttons::process_buttons() {
           );
     }
 
+    // Count held buttons, and when the most recent of them went down.
+    const int64_t now = esp_timer_get_time();
+    int num_held = 0;
+    bool any_down = false;
+    for (int i = 0; i < kNumColors; i++) {
+      if (events[i] == ButtonEvent::Down) {
+        any_down = true;
+        button_down_times[i] = now;
+      }
+      if (events[i] == ButtonEvent::Down || events[i] == ButtonEvent::On) {
+        num_held++;
+      }
+    }
+    if (num_held < 2) {
+      volume_combo_latched = false;
+    }
+    if (combo_still_held_ && (num_held != 2 || any_down)) {
+      // The two-button hold ended short of config mode. Volume selection
+      // carries on with a fresh timeout.
+      combo_still_held_ = false;
+      volume_mode_deadline_us_ = now + kVolumeIdleUs;
+    }
+
+    // Config mode was requested. The restart must not happen with a button
+    // still down: the bootloader treats one of the buttons, held through a
+    // restart, as a request for a factory reset.
+    if (config_requested_) {
+      if (num_held == 0) {
+        boot_mode_enter_config();
+      }
+      prev_bs = bs;
+      continue;
+    }
+
+    // In config mode buttons do nothing except leave it: any new press
+    // restarts into normal operation. So does a long time with nobody
+    // using the web page. Neither interrupts an upload.
+    if (config_mode_) {
+      if (!config_mode_busy() && (any_down || config_mode_idle_expired())) {
+        ESP_LOGI(TAG, "Leaving config mode.");
+        boot_mode_leave_config();
+      }
+      prev_bs = bs;
+      continue;
+    }
+
+    // In volume selection, buttons do not play songs. Any press steps to
+    // the next level; releases are ignored so they do not disturb the LED
+    // bar graph.
+    if (volume_mode_) {
+      if (any_down) {
+        next_volume_level();
+      } else if (combo_still_held_) {
+        // The two buttons that entered volume selection are still down.
+        // Instead of timing out, warn with a triple beep that holding on
+        // leads to config mode, then enter it at kConfigHoldUs.
+        if (!config_warned_ && now > volume_mode_deadline_us_) {
+          config_warned_ = true;
+          player_->play_tone(3);
+        }
+        if (now - combo_down_time_us_ >= kConfigHoldUs) {
+          request_config_mode();
+        }
+      } else if (now > volume_mode_deadline_us_) {
+        exit_volume_mode();
+        // Whatever is still held must be released before it can trigger
+        // volume selection again.
+        volume_combo_latched = true;
+      }
+      prev_bs = bs;
+      continue;
+    }
+
+    // Exactly two buttons held for kVolumeHoldUs enters volume selection.
+    if (num_held == 2 && !volume_combo_latched) {
+      int64_t latest_down = 0;
+      for (int i = 0; i < kNumColors; i++) {
+        if (events[i] == ButtonEvent::Down || events[i] == ButtonEvent::On) {
+          latest_down = std::max(latest_down, button_down_times[i]);
+        }
+      }
+      if (now - latest_down >= kVolumeHoldUs) {
+        volume_combo_latched = true;
+        combo_down_time_us_ = latest_down;
+        combo_still_held_ = true;
+        enter_volume_mode();
+        prev_bs = bs;
+        continue;
+      }
+    }
+
     SongColor new_song = SongColor::Invalid;
     for (int i = 0; i < kNumColors; i++) {
       SongColor color = static_cast<SongColor>(i);
@@ -175,7 +344,6 @@ void Buttons::process_buttons() {
           ESP_LOGE(TAG, "Button %d down.", i);
           new_song = color;
           led_->flare_and_hold(color);
-          button_down_times[i] = esp_timer_get_time();
           break;
 
         case ButtonEvent::On:
@@ -227,8 +395,7 @@ void Buttons::process_buttons() {
       if (player_) {
         player_->stop_playing();
       } else {
-        player_ = std::make_unique<AudioPlayer>(led_->follow_ringbuf(), Led::kFollowRateHz);
-        player_->set_on_play_done(&Buttons::on_play_done_thunk, this);
+        ensure_player();
       }
 
       // Set new color and start playing.

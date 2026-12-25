@@ -1,0 +1,146 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>May Music Box</title>
+<style>
+body{font-family:sans-serif;max-width:40em;margin:1em auto;padding:0 1em}
+section{border:1px solid #ccc;border-radius:6px;padding:.2em 1em .8em;margin:1em 0}
+h2{font-size:1.1em}
+pre{overflow:auto;background:#f4f4f4;padding:.5em;max-height:20em}
+input,button,select{font-size:1em;margin:.2em 0}
+td{padding:.2em .6em .2em 0}
+#msg{position:sticky;top:0;background:#ffd;padding:.5em;min-height:1.2em}
+</style>
+</head>
+<body>
+<h1>May Music Box</h1>
+<div id="msg">Loading...</div>
+
+<section>
+<h2>Volume</h2>
+<div id="volume"></div>
+</section>
+
+<section>
+<h2>Songs</h2>
+<p>Each button plays one MP3 file. Choose a file to replace it.</p>
+<table id="songs"></table>
+</section>
+
+<section>
+<h2>Firmware</h2>
+<p id="fw"></p>
+<input type="file" id="fwfile">
+<button onclick="uploadFirmware()">Upload firmware</button>
+<button onclick="post('/api/revert','')">Use factory firmware</button>
+</section>
+
+<section>
+<h2>Config WiFi network</h2>
+<p>Takes effect the next time config mode starts.</p>
+<label>Name <input id="ssid" maxlength="32"></label><br>
+<label>Password <input id="pass" maxlength="63"></label> (8 to 63 characters)<br>
+<button onclick="saveWifi()">Save</button>
+</section>
+
+<section>
+<h2>Options</h2>
+<p>Settings for newer firmware that this page does not know about. Set a
+key to a whole number or to text; the firmware documents which keys it
+reads.</p>
+<label>Key <input id="okey" maxlength="15"></label>
+<select id="otype"><option value="int">number</option><option value="str">text</option><option value="del">delete</option></select>
+<label>Value <input id="oval"></label>
+<button onclick="setOption()">Set</button>
+</section>
+
+<section>
+<h2>Stored settings</h2>
+<button onclick="loadNvs()">Show everything stored</button>
+<pre id="nvs"></pre>
+</section>
+
+<section>
+<button onclick="post('/api/exit','')">Leave config mode</button>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const say = text => { $('msg').textContent = text; };
+
+// Sends a request and reports upload progress. Resolves with the reply text.
+function send(method, url, body, label) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url);
+    xhr.upload.onprogress = e => {
+      if (label && e.lengthComputable) {
+        say(label + ': ' + Math.round(100 * e.loaded / e.total) + '%');
+      }
+    };
+    xhr.onload = () => {
+      say(xhr.responseText || ('Status ' + xhr.status));
+      (xhr.status < 300 ? resolve : reject)(xhr.responseText);
+    };
+    xhr.onerror = () => { say('Connection lost.'); reject(); };
+    xhr.send(body);
+  });
+}
+const post = (url, body) => send('POST', url, body).then(refresh, () => {});
+
+function refresh() {
+  return fetch('/api/status').then(r => r.json()).then(s => {
+    $('fw').textContent = 'Running ' + s.running + ' firmware, version ' + s.version +
+        '. Uploaded firmware: ' + (s.ota_version || 'none') +
+        (s.use_ota ? ' (in use).' : ' (not in use).');
+    $('ssid').value = s.ssid;
+
+    $('volume').innerHTML = '';
+    for (let level = 1; level <= s.levels; level++) {
+      const b = document.createElement('button');
+      b.textContent = level;
+      b.disabled = (level == s.volume);
+      b.onclick = () => post('/api/volume', String(level));
+      $('volume').append(b, ' ');
+    }
+
+    $('songs').innerHTML = '';
+    for (const song of s.songs) {
+      const row = $('songs').insertRow();
+      row.insertCell().textContent = song.color;
+      row.insertCell().textContent = song.name + '.mp3';
+      row.insertCell().textContent =
+          song.size < 0 ? 'missing' : (song.size / 1048576).toFixed(1) + ' MB';
+      const file = document.createElement('input');
+      file.type = 'file';
+      file.accept = '.mp3,audio/mpeg';
+      file.onchange = () => {
+        if (file.files[0]) {
+          send('PUT', '/api/audio/' + song.name, file.files[0], 'Uploading ' + song.name)
+              .then(refresh, () => {});
+        }
+      };
+      row.insertCell().append(file);
+    }
+  });
+}
+
+function uploadFirmware() {
+  const file = $('fwfile').files[0];
+  if (!file) { say('Choose a firmware file first.'); return; }
+  send('POST', '/api/ota', file, 'Uploading firmware').catch(() => {});
+}
+function saveWifi() { post('/api/wifi', $('ssid').value + '\n' + $('pass').value); }
+function setOption() {
+  post('/api/option', $('okey').value + '\n' + $('otype').value + '\n' + $('oval').value);
+}
+function loadNvs() {
+  fetch('/api/nvs').then(r => r.text()).then(t => { $('nvs').textContent = t; });
+}
+
+refresh().then(() => say('Ready.'), () => say('Could not load status.'));
+</script>
+</body>
+</html>

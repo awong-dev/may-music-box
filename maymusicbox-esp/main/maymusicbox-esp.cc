@@ -14,6 +14,7 @@
 #include "sdmmc_cmd.h"
 
 #include "audio_player.h"
+#include "boot_mode.h"
 #include "buttons.h"
 #include "led.h"
 #include "logging.h"
@@ -22,8 +23,10 @@
 // Look at this as an example of 2 outputs.
 // https://github.com/espressif/esp-adf/blob/master/examples/advanced_examples/http_play_and_save_to_file/main/http_play_and_save_to_file.c
 
-// Mounts the SD Card connected to VSPI default pins on /sdcard
-sdmmc_card_t* mount_sdcard() {
+// Mounts the SD Card connected to VSPI default pins on /sdcard. If the card
+// cannot be mounted this aborts when |required|, and otherwise returns
+// nullptr.
+sdmmc_card_t* mount_sdcard(bool required) {
   ESP_LOGI(TAG, "Configuring SD card GPIO");
   static const gpio_config_t sd_out_pins = {
     .pin_bit_mask = (
@@ -79,8 +82,15 @@ sdmmc_card_t* mount_sdcard() {
   ESP_LOGI(TAG, "Mounting filesystem");
 
   sdmmc_card_t* card = NULL;
-  ESP_ERROR_CHECK(esp_vfs_fat_sdspi_mount(kMountPoint, &host, &slot_config,
-        &mount_config, &card));
+  esp_err_t err = esp_vfs_fat_sdspi_mount(kMountPoint, &host, &slot_config,
+        &mount_config, &card);
+  if (err != ESP_OK) {
+    if (required) {
+      ESP_ERROR_CHECK(err);
+    }
+    ESP_LOGE(TAG, "SD card not mounted: %d", err);
+    return nullptr;
+  }
 
   return card;
 }
@@ -92,6 +102,9 @@ void run_buttons(void* param) {
 
 extern "C" void app_main(void)
 {
+  // May restart instead of returning, to hand over to OTA firmware.
+  const BootMode boot_mode = boot_mode_init();
+
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   // Unused pin. Set to output.
   gpio_set_direction(GPIO_NUM_12, GPIO_MODE_OUTPUT);
@@ -99,7 +112,13 @@ extern "C" void app_main(void)
   Led led;
 
   init_ulp();
-  if (cause != ESP_SLEEP_WAKEUP_ULP) {
+  if (boot_mode == BootMode::Config) {
+    // This boot is a restart, not a wake: the ULP program has to be loaded
+    // for the buttons to work. Config mode stays up until it restarts.
+    ESP_LOGE(TAG, "Config mode boot");
+    start_ulp();
+    wake_hold_awake(true);
+  } else if (cause != ESP_SLEEP_WAKEUP_ULP) {
     ESP_LOGE(TAG, "FULL Reset: %d", cause);
     start_ulp();
     led.flare_all_and_follow();
@@ -111,11 +130,16 @@ extern "C" void app_main(void)
     enter_sleep();
   }
 
-  mount_sdcard();
+  // Config mode must come up without a card, or there would be no way to
+  // update firmware on a box whose card has failed.
+  mount_sdcard(boot_mode != BootMode::Config);
   Buttons buttons(&led);
+  if (boot_mode == BootMode::Config) {
+    buttons.start_config_mode();
+  }
 
   vTaskDelay(500 / portTICK_PERIOD_MS);
-  xTaskCreatePinnedToCore(&run_buttons, "button_task", 4096, &buttons, 5, NULL, 0);
+  xTaskCreatePinnedToCore(&run_buttons, "button_task", 6144, &buttons, 5, NULL, 0);
   while (1) {
     vTaskDelay(portMAX_DELAY);
   }

@@ -1,0 +1,13 @@
+# Factory image plus a single OTA slot.
+#
+# The factory image is only ever written over serial. Config mode always runs
+# from it and writes new firmware to ota_0, so a bad update can never damage
+# the updater. A factory reset (see CONFIG_BOOTLOADER_FACTORY_RESET) erases
+# nvs and otadata, which boots the factory image with default settings.
+#
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x4000
+otadata,  data, ota,     0xd000,   0x2000
+phy_init, data, phy,     0xf000,   0x1000
+factory,  app,  factory, 0x10000,  0x1F0000
+ota_0,    app,  ota_0,   0x200000, 0x1F0000

@@ -33,6 +33,9 @@ const int ACTION_WAKE_LEASE_MS = 5 * 1000;
 portMUX_TYPE g_wake_mux = portMUX_INITIALIZER_UNLOCKED;
 std::atomic_bool g_sleep_committed{false};
 
+// Set by wake_hold_awake(). Blocks sleep regardless of the lease.
+std::atomic_bool g_hold_awake{false};
+
 RTC_DATA_ATTR uint32_t g_wake_button_state;
 
 // LED outputs. These are driven low and held during deep sleep. They must
@@ -61,7 +64,9 @@ const std::array ISOLATE_PINS = {
   GPIO_NUM_12,
 };
 
-int32_t get_time_ms() {
+// IRAM because wake_incr() is called from the button ISR, which is registered
+// to run even while the flash cache is disabled (e.g. during an NVS write).
+int32_t IRAM_ATTR get_time_ms() {
   return static_cast<int>(esp_timer_get_time() / 1000);
 }
 
@@ -98,7 +103,7 @@ void config_button_pins() {
 bool try_commit_sleep() {
   bool commit = false;
   portENTER_CRITICAL(&g_wake_mux);
-  if (get_time_ms() > g_wake_sleep_at) {
+  if (!g_hold_awake && get_time_ms() > g_wake_sleep_at) {
     g_sleep_committed = true;
     commit = true;
   }
@@ -249,6 +254,10 @@ bool wake_incr() {
   }
   portEXIT_CRITICAL_SAFE(&g_wake_mux);
   return renewed;
+}
+
+void wake_hold_awake(bool hold) {
+  g_hold_awake = hold;
 }
 
 bool wake_sleep_committed() {

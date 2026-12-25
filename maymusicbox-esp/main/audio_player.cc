@@ -1,7 +1,9 @@
 #include "audio_player.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <iterator>
 
 #include "audio_def.h"
 #include "audio_element.h"
@@ -16,10 +18,21 @@
 
 #include "logging.h"
 #include "led_downmix.h"
+#include "settings.h"
+#include "tone_source.h"
 #include "wake.h"
 
 namespace {
-constexpr int kDefaultVolume = -12;  // from -64 to 64.  -64 is very quiet. 64 is max.  -15 seems good.
+// I2S ALC volume for each volume level, quiet to loud. The ALC range is -64
+// to 64: -64 is very quiet, 64 is max. The middle entry is the default.
+constexpr std::array<int, AudioPlayer::kNumVolumeLevels> kVolumeByLevel = {
+  -22, -17, -12, -7, -2,
+};
+
+// One long beep on its own; several are shorter and closer together.
+constexpr int kSingleBeepMs = 300;
+constexpr int kRepeatedBeepMs = 120;
+constexpr int kRepeatedBeepGapMs = 90;
 }  // namespace
 
 AudioPlayer::AudioPlayer(ringbuf_handle_t follow_ringbuf, int follow_rate) {
@@ -50,16 +63,33 @@ AudioPlayer::AudioPlayer(ringbuf_handle_t follow_ringbuf, int follow_rate) {
   fatfs_cfg.type = AUDIO_STREAM_READER;
   fatfs_stream_reader_ = fatfs_stream_init(&fatfs_cfg);
 
+  // Setup the beep used by volume selection.
+  tone_source_cfg_t tone_cfg;
+  tone_source_ = tone_source_init(&tone_cfg);
+  mem_assert(tone_source_);
+
   // Configure the pipeline.
   audio_pipeline_register(pipeline_, fatfs_stream_reader_, "file");
   audio_pipeline_register(pipeline_, mp3_decoder_, "decoder");
   audio_pipeline_register(pipeline_, led_downmix_, "filter");
   audio_pipeline_register(pipeline_, i2s_stream_writer_, "i2s");
+  audio_pipeline_register(pipeline_, tone_source_, "tone");
+
+  // Listen to every element directly rather than through
+  // audio_pipeline_set_listener(). The pipeline is relinked when switching
+  // between songs and the beep, and relinking drops a pipeline-level
+  // listener and rebuilds the queue set the pipeline thread is blocked on.
+  // Element-level listeners are set once here, before that thread starts.
+  audio_event_iface_cfg_t evt_cfg = AUDIO_EVENT_IFACE_DEFAULT_CFG();
+  evt_ = audio_event_iface_init(&evt_cfg);
+  mem_assert(evt_);
+  for (auto el : {fatfs_stream_reader_, mp3_decoder_, led_downmix_,
+                  i2s_stream_writer_, tone_source_}) {
+    ESP_ERROR_CHECK(audio_element_msg_set_listener(el, evt_));
+  }
 
   // Link pipeline.
-  static std::array link_tag = {"file", "decoder", "filter", "i2s"};
-  //static std::array link_tag = {"file", "decoder", "i2s"};
-  audio_pipeline_link(pipeline_, &link_tag[0], link_tag.size());
+  link_chain(Chain::Song);
 
   // Enable chip.
   ESP_LOGI(TAG, "Turning on max98375a");
@@ -82,13 +112,63 @@ AudioPlayer::AudioPlayer(ringbuf_handle_t follow_ringbuf, int follow_rate) {
   ESP_ERROR_CHECK(rtc_gpio_isolate(GPIO_NUM_4));
 
   // Set initial volume using I2S ALC.
-  i2s_alc_volume_set(i2s_stream_writer_, kDefaultVolume);
+  volume_level_ = settings_volume_level();
+  i2s_alc_volume_set(i2s_stream_writer_, kVolumeByLevel[volume_level_ - 1]);
   int v;
   i2s_alc_volume_get(i2s_stream_writer_, &v);
-  ESP_LOGI(TAG, "Volume set to %d", v);
+  ESP_LOGI(TAG, "Volume level %d, set to %d", volume_level_, v);
 
 // TODO: This is a threading problem. Multiple tasks handling pipeline_, mp3_decoder_, etc.
   xTaskCreatePinnedToCore(&AudioPlayer::pipeline_task_thunk, "pipeline_task", 4096, this, 5, NULL, 0);
+}
+
+void AudioPlayer::link_chain(Chain chain) {
+  if (chain_ == chain) {
+    return;
+  }
+  static const char* kSongTags[] = {"file", "decoder", "filter", "i2s"};
+  // The beep skips the downmix filter so it does not feed the LED follow
+  // ringbuf: in volume selection the LEDs show the level instead.
+  static const char* kToneTags[] = {"tone", "i2s"};
+
+  // audio_pipeline_link() unlinks whatever was linked before.
+  if (chain == Chain::Song) {
+    ESP_ERROR_CHECK(audio_pipeline_link(pipeline_, kSongTags, std::size(kSongTags)));
+  } else {
+    ESP_ERROR_CHECK(audio_pipeline_link(pipeline_, kToneTags, std::size(kToneTags)));
+  }
+  chain_ = chain;
+}
+
+void AudioPlayer::set_volume_level(int level) {
+  level = std::clamp(level, 1, kNumVolumeLevels);
+  volume_level_ = level;
+  i2s_alc_volume_set(i2s_stream_writer_, kVolumeByLevel[level - 1]);
+  ESP_LOGI(TAG, "Volume level %d, set to %d", level, kVolumeByLevel[level - 1]);
+  if (settings_set_volume_level(level) != ESP_OK) {
+    ESP_LOGE(TAG, "Saving volume level failed.");
+  }
+}
+
+void AudioPlayer::play_tone(int beeps) {
+  if (!wake_incr()) {
+    return;
+  }
+  stop_playing();
+  link_chain(Chain::Tone);
+
+  // The beep is not a song: when it finishes there is no LED to turn off.
+  playing_color_ = SongColor::Invalid;
+
+  tone_source_set_format(tone_source_, i2s_rate_, i2s_channels_);
+  if (beeps <= 1) {
+    tone_source_set_pattern(tone_source_, 1, kSingleBeepMs, 0);
+  } else {
+    tone_source_set_pattern(tone_source_, beeps, kRepeatedBeepMs, kRepeatedBeepGapMs);
+  }
+  audio_pipeline_reset_ringbuffer(pipeline_);
+  audio_pipeline_reset_elements(pipeline_);
+  audio_pipeline_run(pipeline_);
 }
 
 void AudioPlayer::stop_playing() {
@@ -104,17 +184,10 @@ void AudioPlayer::start_playing(SongColor color) {
     // to be cut off.
     return;
   }
-  static constexpr std::array kSongs = {
-    "/sdcard/violin.mp3",
-    "/sdcard/piano.mp3",
-    "/sdcard/french_horn.mp3",
-    "/sdcard/orchestra.mp3",
-    "/sdcard/harp.mp3",
-    "/sdcard/flute.mp3"
-  };
-        
-  const auto song = kSongs[static_cast<int>(color)];
+  char song[64];
+  snprintf(song, sizeof(song), "/sdcard/%s.mp3", kSongNames[static_cast<int>(color)]);
   ESP_LOGI(TAG, "Song: %s", song);
+  link_chain(Chain::Song);
   audio_element_set_uri(fatfs_stream_reader_, song);
   audio_pipeline_reset_ringbuffer(pipeline_);
   audio_pipeline_reset_elements(pipeline_);
@@ -134,10 +207,8 @@ esp_err_t AudioPlayer::get_volume(void *obj, int* vol) {
 }
 
 void AudioPlayer::pipeline_task() {
-  audio_event_iface_cfg_t evt_cfg = AUDIO_EVENT_IFACE_DEFAULT_CFG();
-  audio_event_iface_handle_t evt = audio_event_iface_init(&evt_cfg);
-
-  audio_pipeline_set_listener(pipeline_, evt);
+  // Listeners were registered on evt_ in the constructor.
+  audio_event_iface_handle_t evt = evt_;
 
   while (1) {
     /* Handle event interface messages from pipeline
@@ -158,6 +229,8 @@ void AudioPlayer::pipeline_task() {
         ESP_LOGI(TAG, "[ * ] Received music info from mp3 decoder, sample_rates=%d, bits=%d, ch=%d",
             music_info.sample_rates, music_info.bits, music_info.channels);
 
+        i2s_rate_ = music_info.sample_rates;
+        i2s_channels_ = music_info.channels;
         led_downmix_setinfo(led_downmix_, music_info.sample_rates, music_info.bits, music_info.channels);
         audio_element_setinfo(i2s_stream_writer_, &music_info);
         ESP_ERROR_CHECK(i2s_stream_set_clk(i2s_stream_writer_, music_info.sample_rates, music_info.bits, music_info.channels));
@@ -190,7 +263,8 @@ void AudioPlayer::pipeline_task() {
         // rule out the reset state here.
         const bool errored =
             (source == fatfs_stream_reader_ || source == mp3_decoder_
-             || source == led_downmix_ || source == i2s_stream_writer_)
+             || source == led_downmix_ || source == i2s_stream_writer_
+             || source == tone_source_)
             && status >= AEL_STATUS_ERROR_OPEN
             && status <= AEL_STATUS_ERROR_UNKNOWN
             && el_state != AEL_STATE_INIT;
